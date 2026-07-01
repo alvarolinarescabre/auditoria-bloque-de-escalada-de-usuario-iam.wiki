@@ -1,29 +1,36 @@
-Auditoría y Bloqueo de Escalada de Privilegios en Tiempo Real
+# Auditoría y Bloqueo de Escalada de Privilegios en Tiempo Real
 
 ## 🎯 Objetivo de la Práctica
-Implementar un sistema de Respuesta a Incidentes (IR) impulsado por eventos que detecte de forma instantánea cualquier intento de escalada de privilegios en AWS IAM (como un usuario intentando auto-asignarse permisos de administrador). El sistema aislará automáticamente la identidad comprometida en milisegundos sin intervención humana.
+Implementar un sistema de Respuesta a Incidentes (IR) impulsado por eventos que detecte de forma instantánea cualquier intento de escalada de privilegios en AWS IAM. El sistema aislará automáticamente la identidad comprometida en milisegundos.
 
 ## 🏛️ Arquitectura de la Solución
 
-El sistema funciona bajo el paradigma de gobernanza reactiva utilizando los siguientes componentes nativos:
+El sistema funciona bajo el paradigma de gobernanza reactiva:
+1. **El Sensor (AWS CloudTrail):** Registra las llamadas a la API de IAM (`AttachUserPolicy`, `PutUserPolicy`).
+2. **El Bus de Eventos (Amazon EventBridge):** Filtra en tiempo real los logs buscando patrones maliciosos.
+3. **El Motor de Remediación (AWS Lambda):** Ejecuta código Python para inyectar una política `DenyAll` al usuario atacante.
 
-1. **El Sensor (AWS CloudTrail):** Registra todas las llamadas a la API de IAM (`AttachUserPolicy`, `PutUserPolicy`).
-2. **El Bus de Eventos (Amazon EventBridge):** Filtra en tiempo real los logs de CloudTrail buscando patrones de modificación de políticas.
-3. **El Motor de Remediación (AWS Lambda):** Ejecuta código Python (Boto3) para inyectar una política de denegación absoluta (`DenyAll`) al usuario atacante.
+---
 
-## 📋 Requisitos Previos
+## ⚠️ Requisitos Previos Críticos (¡No saltar!)
 
-| Servicio / Herramienta | Descripción del Requisito |
-| :--- | :--- |
-| **AWS CloudTrail** | Debe existir un *Trail* activo en la cuenta registrando eventos de gestión (*Management Events*). |
-| **AWS CLI** | Configurada localmente con credenciales de administrador para realizar el despliegue. |
-| **Permisos IAM** | Capacidad para desplegar *stacks* y crear Roles IAM (`CAPABILITY_NAMED_IAM`). |
+Para que esta arquitectura orientada a eventos funcione, es obligatorio preparar el entorno. 
+
+### 1. Encender AWS CloudTrail
+Si CloudTrail está apagado, EventBridge será "ciego" y no detectará la escalada de privilegios.
+1. Ve a la consola de AWS (Región: **Norte de Virginia / us-east-1**).
+2. Abre **CloudTrail** -> **Trails (Registros)** -> **Create trail**.
+3. **Name:** `SecOps-Audit-Trail`.
+4. **Storage:** Deja que cree un nuevo bucket S3 por defecto.
+5. **KMS:** *Desmarca* la casilla "Log file SSE-KMS encryption" (para simplificar la prueba). Haz clic en *Next*.
+6. **Event type:** Asegúrate de marcar **Management events** (Lectura y Escritura). Haz clic en *Next* y luego en *Create trail*.
+7. Verifica que el estado diga **Logging: ON**.
 
 ---
 
 ## 🚀 Despliegue de Infraestructura como Código (IaC)
 
-Toda la arquitectura (incluyendo el código Python de la función Lambda) está encapsulada en una única plantilla de AWS CloudFormation para garantizar su inmutabilidad.
+Toda la arquitectura (políticas, roles, reglas y código Python) está encapsulada en una única plantilla de CloudFormation.
 
 ### 1. Plantilla YAML (`iam-quarantine-remediation.yaml`)
 
@@ -33,12 +40,9 @@ Crea un archivo llamado `iam-quarantine-remediation.yaml` en tu repositorio y pe
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >
   Práctica Avanzada SecOps: Detección y bloqueo en tiempo real de escalada de privilegios
-  utilizando CloudTrail, EventBridge y una función Lambda en Python.
+  utilizando CloudTrail, EventBridge y Lambda (Despliegue obligatorio en us-east-1).
 
 Resources:
-  # ==============================================================================
-  # 1. POLÍTICA DE CUARENTENA: La "camisa de fuerza"
-  # ==============================================================================
   QuarantinePolicy:
     Type: 'AWS::IAM::ManagedPolicy'
     Properties:
@@ -51,9 +55,6 @@ Resources:
             Action: '*'
             Resource: '*'
 
-  # ==============================================================================
-  # 2. ROL DE EJECUCIÓN LAMBDA: Permisos del motor
-  # ==============================================================================
   LambdaSecOpsRole:
     Type: 'AWS::IAM::Role'
     Properties:
@@ -76,9 +77,6 @@ Resources:
                 Action: 'iam:AttachUserPolicy'
                 Resource: '*'
 
-  # ==============================================================================
-  # 3. FUNCIÓN LAMBDA: Código Python (Boto3)
-  # ==============================================================================
   PrivilegeEscalationRemediationFunction:
     Type: 'AWS::Lambda::Function'
     Properties:
@@ -127,9 +125,6 @@ Resources:
                   logger.error(f"Error procesando la remediación: {str(e)}")
                   raise e
 
-  # ==============================================================================
-  # 4. REGLA DE EVENTBRIDGE: El sensor de eventos
-  # ==============================================================================
   IamSecurityRule:
     Type: 'AWS::Events::Rule'
     Properties:
@@ -152,9 +147,6 @@ Resources:
         - Arn: !GetAtt PrivilegeEscalationRemediationFunction.Arn
           Id: 'TargetLambdaFunction'
 
-  # ==============================================================================
-  # 5. PERMISO LAMBDA: Integración con EventBridge
-  # ==============================================================================
   PermissionForEventsToInvokeLambda:
     Type: 'AWS::Lambda::Permission'
     Properties:
@@ -171,15 +163,18 @@ Outputs:
 
 ```
 
-### 2. Comando de Ejecución (AWS CLI)
+### 2. Comando de Ejecución (Obligatorio en `us-east-1`)
 
-Abre tu terminal en el directorio donde guardaste el archivo y lanza el despliegue:
+> **El "Secreto" de IAM:** AWS IAM es un servicio global. Por diseño, CloudTrail siempre envía los eventos de IAM al bus de EventBridge de la región **Norte de Virginia (us-east-1)**, sin importar de dónde sea el usuario. Si despliegas esta infraestructura en otra región, nunca capturará los eventos.
+
+Abre tu terminal y ejecuta el despliegue forzando la región con la bandera `--region us-east-1`:
 
 ```bash
 aws cloudformation deploy \
   --template-file iam-quarantine-remediation.yaml \
   --stack-name SecOps-IAM-Quarantine \
-  --capabilities CAPABILITY_NAMED_IAM
+  --capabilities CAPABILITY_NAMED_IAM \
+  --region us-east-1
 
 ```
 
@@ -187,9 +182,9 @@ aws cloudformation deploy \
 
 ## 🧪 Pruebas y Validación (Chaos Engineering)
 
-Para validar la efectividad de la automatización, realizaremos un simulacro controlado.
+Para validar la efectividad de la automatización, realizaremos un simulacro de intrusión.
 
-### Fase 1: Preparar la prueba
+### Fase 1: Preparar al atacante
 
 1. Ve a la consola de IAM y crea un usuario de prueba llamado `hacker-interno`.
 2. Asígnale acceso a la consola de AWS con contraseña.
@@ -199,19 +194,20 @@ Para validar la efectividad de la automatización, realizaremos un simulacro con
 
 1. Inicia sesión en la consola de AWS utilizando las credenciales de `hacker-interno`.
 2. Dirígete a **IAM -> Usuarios**, selecciona tu propio usuario (`hacker-interno`) y haz clic en **Añadir permisos**.
-3. Busca y adjúntate la política `AdministratorAccess`. La acción tendrá éxito inicialmente.
-4. Inmediatamente después, intenta ir a otro servicio (ej. EC2) o crear una llave de acceso.
+3. Busca y adjúntate la política `AdministratorAccess`. La interfaz te dirá que la acción tuvo éxito.
+4. **El Bloqueo:** Inmediatamente después, intenta ir a otro servicio (ej. EC2) o crear una llave de acceso.
+* *Resultado:* La consola se llenará de errores de **Access Denied**. Has sido puesto en cuarentena.
 
-> **✅ Resultado Esperado:** En un lapso de 2 a 3 segundos, la consola se llenará de errores de *Access Denied*. La función Lambda ha detectado la escalada y te ha puesto en cuarentena.
+
 
 ---
 
-## 🔍 Trazabilidad y Evidencia Forense
+## 🔍 Trazabilidad y Evidencia Forense (Auditoría)
 
-Si necesitas demostrar en una auditoría que la infraestructura responde de forma autónoma a los ataques, recolecta la siguiente evidencia:
+Para demostrar en una auditoría que la infraestructura responde de forma autónoma:
 
-1. **Estado en IAM:** Inicia sesión con un administrador real. Verás que el usuario `hacker-interno` ahora tiene adjunta la política `DenyAllSecOpsQuarantine`.
-2. **Logs de CloudWatch:** Dirígete a `/aws/lambda/SecOps-IAM-Quarantine`. En el flujo de registros (Log Stream) encontrarás el siguiente rastro de ejecución del código Python:
+1. **Estado en IAM:** Inicia sesión con tu administrador real. Verás que el usuario `hacker-interno` ahora tiene adjunta la política `DenyAllSecOpsQuarantine`.
+2. **Logs de CloudWatch:** Dirígete a **CloudWatch -> Log groups** (asegúrate de estar en `us-east-1`). Entra a `/aws/lambda/SecOps-IAM-Quarantine` y revisa el flujo de registros. Encontrarás la evidencia exacta de la ejecución:
 ```text
 [INFO] ⚠️ Detectada acción 'AttachUserPolicy' por el usuario 'hacker-interno'.
 [INFO] ✅ Usuario 'hacker-interno' aislado exitosamente.
