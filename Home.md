@@ -174,7 +174,7 @@ aws cloudformation deploy \
   --template-file iam-quarantine-remediation.yaml \
   --stack-name SecOps-IAM-Quarantine \
   --capabilities CAPABILITY_NAMED_IAM \
-  --region us-east-1
+  --region eu-west-1
 
 ```
 
